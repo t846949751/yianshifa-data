@@ -105,7 +105,7 @@ public class CaseImportActivity extends Activity {
         super.onResume();
         if (!autoOpened && !busy) {
             autoOpened = true;
-            if (savedInstanceState == null) pickFile();
+            pickFile();
         }
     }
 
