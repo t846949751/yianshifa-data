@@ -35,6 +35,7 @@ import java.util.zip.ZipOutputStream;
 /**
  * 上传文件识别（纯 Java，无第三方库）：
  *   .docx -> ZipInputStream 读 word/document.xml 的 w:t
+ *   .doc  -> OLE 二进制启发式抽 UTF-16LE 文本段（市长热线旧系统文件）
  *   .txt  -> UTF-8 优先，失败 GBK
  *   .pdf  -> 找 stream/endstream，FlateDecode 用 Inflater 解压，从 Tj/TJ 提字符串（含十六进制 + ToUnicode CMap）
  * 以及字段启发式拆分、同步包 zip 生成。
@@ -84,11 +85,10 @@ public class CaseImporter {
                 r.unrecognized = true;
                 r.error = "这个文件识别不了（扫描件/图片），可以一键分享发给 Somi 处理";
                 return r;
-            } else if (lower.endsWith(".doc") || lm.equals("application/msword")) {
-                r.error = "暂不支持旧版 .doc 格式，请另存为 .docx 或 PDF 后再上传（也可以一键分享发给 Somi 处理）";
-                return r;
+            } else if (lower.endsWith(".doc") || lm.equals("application/msword") || isOle(file)) {
+                text = extractDoc(file);
             } else {
-                r.error = "暂不支持这种文件类型（支持 docx / pdf / txt / 图片），可以一键分享发给 Somi 处理";
+                r.error = "暂不支持这种文件类型（支持 doc / docx / pdf / txt / 图片），可以一键分享发给 Somi 处理";
                 return r;
             }
             text = normalizeText(text);
@@ -127,6 +127,162 @@ public class CaseImporter {
                 return (b[0] == 'P' && b[1] == 'K' && b[2] == 3 && b[3] == 4);
             } finally { in.close(); }
         } catch (Exception e) { return false; }
+    }
+
+    static boolean isOle(File f) {
+        try {
+            FileInputStream in = new FileInputStream(f);
+            try {
+                byte[] b = new byte[8];
+                if (in.read(b) < 8) return false;
+                int[] magic = {0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1};
+                for (int i = 0; i < 8; i++) if ((b[i] & 0xFF) != magic[i]) return false;
+                return true;
+            } finally { in.close(); }
+        } catch (Exception e) { return false; }
+    }
+
+    // ================= DOC（旧版 Word 二进制） =================
+
+    /**
+     * 旧版 .doc（OLE Compound File）启发式抽取：正文通常以 UTF-16LE 存储，
+     * 按偶/奇两种对齐各扫一遍可打印文本段，取中文最多的一遍；
+     * 中文太少时再补扫 GBK 字节段。过滤 OLE 目录名、字体/样式噪声、
+     * 长十六进制/base64 串，连续重复行去重。
+     */
+    public static String extractDoc(File file) throws Exception {
+        if (isZip(file)) return extractDocx(file); // 后缀 .doc 内容其实是 docx
+        byte[] data = readFile(file, MAX_TEXT_BYTES);
+        return extractDoc(data);
+    }
+
+    public static String extractDoc(byte[] data) {
+        String best = "";
+        int bestCjk = -1;
+        for (int offset = 0; offset <= 1; offset++) {
+            String t = scanUtf16Runs(data, offset);
+            int cjk = countCjk(t);
+            if (cjk > bestCjk) { bestCjk = cjk; best = t; }
+        }
+        if (bestCjk < 20) {
+            String gbk = scanGbkRuns(data);
+            if (countCjk(gbk) > bestCjk) best = gbk;
+        }
+        return best;
+    }
+
+    static int countCjk(String s) {
+        int n = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c >= 0x4E00 && c <= 0x9FFF) n++;
+        }
+        return n;
+    }
+
+    static boolean isDocPrintable(char c) {
+        return (c >= 0x20 && c < 0x7F)
+                || (c >= 0x4E00 && c <= 0x9FFF)
+                || (c >= 0x3000 && c <= 0x30FF)
+                || (c >= 0xFF00 && c <= 0xFFEF)
+                || c == 0x201C || c == 0x201D || c == 0x2018 || c == 0x2019
+                || c == 0x2014 || c == 0x00B7 || c == 0x00D7 || c == 0x2264 || c == 0x2265;
+    }
+
+    static String scanUtf16Runs(byte[] data, int offset) {
+        StringBuilder out = new StringBuilder();
+        StringBuilder cur = new StringBuilder();
+        String lastLine = null;
+        for (int i = offset; i + 1 < data.length; i += 2) {
+            char c = (char) ((data[i] & 0xFF) | ((data[i + 1] & 0xFF) << 8));
+            if (c == 0x0D || c == 0x0B || c == 0x07) {
+                cur.append('\n');
+            } else if (c == 0x09) {
+                cur.append(' ');
+            } else if (isDocPrintable(c)) {
+                cur.append(c);
+            } else {
+                lastLine = flushDocRun(cur, out, lastLine);
+            }
+        }
+        flushDocRun(cur, out, lastLine);
+        return out.toString();
+    }
+
+    /** 把一段抽出的文本按行过滤噪声后拼进 out，返回最后一行（去重用）。 */
+    static String flushDocRun(StringBuilder cur, StringBuilder out, String lastLine) {
+        if (cur.length() < 4) { cur.setLength(0); return lastLine; }
+        String run = cur.toString();
+        cur.setLength(0);
+        for (String raw : run.split("\n", -1)) {
+            String line = raw.trim();
+            if (line.length() < 2) continue;
+            if (isDocNoise(line)) continue;
+            if (line.equals(lastLine)) continue;
+            if (out.length() > 0) out.append('\n');
+            out.append(line);
+            lastLine = line;
+        }
+        return lastLine;
+    }
+
+    static final String[] DOC_NOISE_EXACT = {
+            "Root Entry", "SummaryInformation", "DocumentSummaryInformation",
+            "WordDocument", "0Table", "1Table", "Data", "WpsCustomData",
+            "AppVersion", "KSOProductBuildVer", "KSOTemplateDocerSaveRecord",
+            "Normal", "Normal.dotm", "Private chat"
+    };
+
+    static boolean isDocNoise(String line) {
+        for (String n : DOC_NOISE_EXACT) if (line.equals(n)) return true;
+        if (line.startsWith("WPS Office_") || line.startsWith("Microsoft Word")
+                || line.startsWith("MSWordDoc") || line.startsWith("Word.Document")) return true;
+        // 长十六进制 / base64 噪声串（无中文、无空格）
+        if (countCjk(line) == 0 && line.indexOf(' ') < 0 && line.length() >= 24
+                && line.matches("[A-Za-z0-9+/=_\\-]+")) return true;
+        // 纯 ASCII 且像字体名/样式名：无数字、无句末标点、词数少
+        if (countCjk(line) == 0 && !line.matches(".*[0-9].*")
+                && line.matches("[A-Za-z][A-Za-z \\-]{2,40}")) {
+            String low = line.toLowerCase(Locale.US);
+            if (low.contains("font") || low.contains("style") || low.contains("heading")
+                    || low.contains("times") || low.contains("arial") || low.contains("calibri")
+                    || low.contains("simsun") || low.contains("simhei") || low.contains("fangsong")
+                    || low.contains("kaiti") || low.contains("yahei") || low.contains("default")
+                    || low.contains("paragraph") || low.contains("table") || low.contains("header")
+                    || low.contains("footer") || low.contains("toc") || low.contains("caption")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 补充：扫 GBK 双字节中文段（8-bit 压缩文本的老文件）。 */
+    static String scanGbkRuns(byte[] data) {
+        StringBuilder out = new StringBuilder();
+        String lastLine = null;
+        int i = 0;
+        while (i < data.length) {
+            int start = i;
+            int cjk = 0;
+            while (i < data.length) {
+                int b = data[i] & 0xFF;
+                if (b >= 0x81 && b <= 0xFE && i + 1 < data.length) {
+                    int b2 = data[i + 1] & 0xFF;
+                    if (b2 >= 0x40 && b2 <= 0xFE && b2 != 0x7F) { i += 2; cjk++; continue; }
+                }
+                if (b == '\n' || b == '\r' || b == '\t' || (b >= 0x20 && b < 0x7F)) { i++; continue; }
+                break;
+            }
+            if (i - start >= 8 && cjk >= 4) {
+                try {
+                    String s = new String(data, start, i - start, Charset.forName("GBK"));
+                    StringBuilder cur = new StringBuilder(s);
+                    lastLine = flushDocRun(cur, out, lastLine);
+                } catch (Exception ignore) { }
+            }
+            i++;
+        }
+        return out.toString();
     }
 
     static boolean hasEnoughText(String t) {

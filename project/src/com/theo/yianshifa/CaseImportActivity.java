@@ -133,7 +133,7 @@ public class CaseImportActivity extends Activity {
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(dp(16), dp(16), dp(16), dp(16));
 
-        TextView hint = tv("上传一份文件即可，自动识别案例内容，不用先填表。\n支持 Word（.docx）、PDF、TXT、图片。", 14, TEXT, false);
+        TextView hint = tv("上传一份文件即可，自动识别案例内容，不用先填表。\n支持 Word（.doc/.docx）、PDF、TXT、图片。", 14, TEXT, false);
         hint.setLineSpacing(dp(3), 1.15f);
         content.addView(hint);
 

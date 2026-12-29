@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-build_yianshifa.py — 打包「以案释法」安卓 APK (com.theo.yianshifa 1.1, versionCode 2)。
+build_yianshifa.py — 打包「以案释法」安卓 APK (com.theo.yianshifa 1.2, versionCode 3)。
 
 流程（沿用 ~/workspace/android-build 离线工具链，只读引用）：
   1. aapt2 compile + link -> 资源编译、R.java、assets/cases.json 打包
